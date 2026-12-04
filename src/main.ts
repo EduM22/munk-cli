@@ -3,53 +3,7 @@ import { denoPlugin } from "@deno/esbuild-plugin";
 import { parse } from "@std/toml";
 import { dirname, resolve } from "@std/path";
 
-const VERSION = "v0.8.0";
-
-if (import.meta.main) {
-  try {
-    const args = Deno.args;
-
-    if (args.length === 0 || hasFlag(args, "--help", "-h", "help")) {
-      printHelp();
-      Deno.exit(0);
-    }
-
-    if (hasFlag(args, "--version", "-v", "version")) {
-      console.log(`munk version: ${VERSION}`);
-      Deno.exit(0);
-    }
-
-    const command = args[0];
-
-    switch (command) {
-      case "deploy":
-        await handleDeploy(args.slice(1));
-        break;
-      case "bundle":
-        await handleBundle(args.slice(1));
-        break;
-      case "list":
-        await handleList(args.slice(1));
-        break;
-      case "delete":
-        await handleDelete(args.slice(1));
-        break;
-      case "logs":
-        await handleLogs(args.slice(1));
-        break;
-      case "health":
-        await handleHealth(args.slice(1));
-        break;
-      default:
-        console.error(`Unknown command: '${command}'`);
-        printHelp();
-        Deno.exit(1);
-    }
-  } catch (ex) {
-    console.error(ex instanceof Error ? ex.message : ex);
-    Deno.exit(1);
-  }
-}
+const VERSION = "v0.9.0";
 
 function printHelp() {
   console.log(
@@ -59,59 +13,167 @@ Usage:
   munk <command> [options]
 
 Commands:
-  deploy <file|munk.toml>   Deploy a function to munk-runner
-  bundle <file|munk.toml>   Bundle a function into munk.js locally
+  deploy <file|config.toml> Deploy a function to munk-runner
+  bundle <file|config.toml> Bundle a function into ./munk.js locally
   list                      List all deployed functions
   delete <function-id>      Delete a deployed function
   logs [function-id]        View or stream execution logs (function-id optional with -f)
   health                    Check server health status and version
 
 Options:
-  --t, --token <token>      Admin authentication token (or set MUNK_TOKEN env)
-  --h, --host <domain>      Munk server host domain (default: https://admin.ecma.run or MUNK_HOST env)
-  -n, --name <name>         Function name (optional)
-  --env-file <file>         Path to .env file for function environment variables
-  --cpu-limit <limit>       CPU limit for execution (default: 50ms)
-  --wall-limit <limit>      Wall time limit for execution (default: 10s)
-  -f, --follow              Stream real-time logs via SSE (logs command only)
-  -l, --limit <number>      Max number of historical logs to fetch (logs command only, default: 100)
+  --t, --token <token>      Admin authentication token (or MUNK_TOKEN env)
+  --h, --host <domain>      Munk server host URL (default: https://admin.ecma.run or MUNK_HOST env)
+  -n, --name <name>         Function name (deploy only)
+  --env-file <file>         Path to .env file for function environment variables (deploy only)
+  --cpu-limit <limit>       CPU limit for execution (deploy only, default: 50ms)
+  --wall-limit <limit>      Wall time limit for execution (deploy only, default: 10s)
+  -f, --follow              Stream real-time logs via SSE (logs only)
+  -l, --limit <number>      Max number of historical logs to fetch (logs only, default: 100)
   -h, --help                Show help information
   -v, --version             Show CLI version
+
+Configuration:
+  Token and host are resolved in order: CLI flags > TOML config > env vars > defaults.
+  list, delete, logs, and health automatically read ./munk.toml if present.
 `,
   );
 }
 
-function getArgValue(args: string[], ...flags: string[]): string | undefined {
-  for (const flag of flags) {
-    const idx = args.findIndex((x) => x === flag);
-    if (idx !== -1 && idx + 1 < args.length) {
-      return args[idx + 1];
+export interface ParsedArgs {
+  positionals: string[];
+  token?: string;
+  host?: string;
+  name?: string;
+  envFile?: string;
+  cpuLimit?: string;
+  wallLimit?: string;
+  limit?: string;
+  follow: boolean;
+  help: boolean;
+  version: boolean;
+}
+
+type ValueOptionKey =
+  | "token"
+  | "host"
+  | "name"
+  | "envFile"
+  | "cpuLimit"
+  | "wallLimit"
+  | "limit";
+
+type BooleanOptionKey = "follow" | "help" | "version";
+
+const VALUE_FLAGS: Record<string, ValueOptionKey> = {
+  "--t": "token",
+  "--token": "token",
+  "--h": "host",
+  "--host": "host",
+  "--domain": "host",
+  "-n": "name",
+  "--name": "name",
+  "--env-file": "envFile",
+  "--cpu-limit": "cpuLimit",
+  "--wall-limit": "wallLimit",
+  "-l": "limit",
+  "--limit": "limit",
+};
+
+const BOOLEAN_FLAGS: Record<string, BooleanOptionKey> = {
+  "-f": "follow",
+  "--follow": "follow",
+  "-h": "help",
+  "--help": "help",
+  "-v": "version",
+  "--version": "version",
+};
+
+function isKnownFlag(arg: string): boolean {
+  const eqIdx = arg.indexOf("=");
+  const name = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+  return name in VALUE_FLAGS || name in BOOLEAN_FLAGS;
+}
+
+export function parseCliArgs(args: string[]): ParsedArgs {
+  const result: ParsedArgs = {
+    positionals: [],
+    follow: false,
+    help: false,
+    version: false,
+  };
+
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+
+    if (afterDoubleDash) {
+      result.positionals.push(arg);
+      continue;
     }
+
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (arg.startsWith("-") && arg.length > 1) {
+      const eqIdx = arg.indexOf("=");
+      const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+      const inlineValue = eqIdx !== -1 ? arg.slice(eqIdx + 1) : undefined;
+
+      if (flagName in BOOLEAN_FLAGS) {
+        if (inlineValue !== undefined) {
+          throw new Error(`Option '${flagName}' does not accept a value.`);
+        }
+        result[BOOLEAN_FLAGS[flagName]] = true;
+        continue;
+      }
+
+      if (flagName in VALUE_FLAGS) {
+        const key = VALUE_FLAGS[flagName];
+        if (inlineValue !== undefined) {
+          if (inlineValue.length === 0) {
+            throw new Error(`Missing value for option '${flagName}'.`);
+          }
+          result[key] = inlineValue;
+        } else {
+          const next = args[i + 1];
+          if (next === undefined || isKnownFlag(next)) {
+            throw new Error(`Missing value for option '${flagName}'.`);
+          }
+          result[key] = next;
+          i++;
+        }
+        continue;
+      }
+
+      throw new Error(`Unknown option: '${flagName}'`);
+    }
+
+    result.positionals.push(arg);
   }
-  return undefined;
+
+  return result;
 }
 
-function hasFlag(args: string[], ...flags: string[]): boolean {
-  return flags.some((flag) => args.includes(flag));
-}
-
-function resolveToken(args: string[], tomlToken?: string): string {
-  const token = getArgValue(args, "--t", "--token") ??
+function resolveToken(parsed: ParsedArgs, tomlToken?: string): string {
+  const token = parsed.token ??
     tomlToken ??
     Deno.env.get("MUNK_TOKEN") ??
     Deno.env.get("MUNK_AUTH_HEADER_VALUE");
 
   if (!token) {
     console.error(
-      "Error: Missing authentication token. Provide via '--t <token>', 'token' in munk.toml, or MUNK_TOKEN env var.",
+      "Error: Missing authentication token. Provide via '--token <token>', 'token' in munk.toml, or MUNK_TOKEN env var.",
     );
     Deno.exit(1);
   }
   return token;
 }
 
-function resolveDomain(args: string[], tomlDomain?: string): string {
-  const domain = getArgValue(args, "--h", "--host", "--domain") ??
+function resolveDomain(parsed: ParsedArgs, tomlDomain?: string): string {
+  const domain = parsed.host ??
     tomlDomain ??
     Deno.env.get("MUNK_HOST") ??
     Deno.env.get("MUNK_DOMAIN") ??
@@ -120,98 +182,119 @@ function resolveDomain(args: string[], tomlDomain?: string): string {
   return domainCheck(domain);
 }
 
-interface TomlConfig {
-  app?: {
-    path?: string;
-    domain?: string;
-    token?: string;
-    name?: string;
-    env?: string;
-    cpu?: string;
-    wall?: string;
-  };
+interface TomlAppConfig {
+  path?: string;
+  domain?: string;
+  token?: string;
+  name?: string;
+  env?: string;
+  cpu?: string;
+  wall?: string;
 }
 
-async function handleDeploy(args: string[]) {
-  if (args.length === 0) {
-    console.error("Usage: munk deploy <entry-point-file|munk.toml> [options]");
+interface TomlConfig {
+  app?: TomlAppConfig;
+}
+
+async function loadDefaultTomlApp(): Promise<TomlAppConfig> {
+  try {
+    const text = await Deno.readTextFile("munk.toml");
+    const obj = parse(text) as TomlConfig;
+    return obj.app ?? {};
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      return {};
+    }
+    throw new Error(
+      `Failed to read 'munk.toml': ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+async function handleDeploy(parsed: ParsedArgs) {
+  const target = parsed.positionals[0];
+  if (!target) {
+    console.error(
+      "Usage: munk deploy <entry-point-file|config.toml> [options]",
+    );
     Deno.exit(1);
   }
 
-  const target = args[0];
   let code = "";
   let domain = "";
   let token = "";
   let envArr: Array<Record<string, string>> = [];
   let cpu = "50ms";
   let wall = "10s";
-  let name: string | undefined = getArgValue(args, "-n", "--name");
+  let name: string | undefined = parsed.name;
 
-  if (target.endsWith("munk.toml")) {
+  if (target.endsWith(".toml")) {
     const text = await Deno.readTextFile(target);
     const obj = parse(text) as TomlConfig;
-    const dir_path = dirname(target);
+    const dirPath = dirname(target);
     const app = obj.app ?? {};
 
-    token = resolveToken(args, app.token);
-    domain = resolveDomain(args, app.domain);
-    cpu = getArgValue(args, "--cpu-limit") ?? app.cpu ?? "50ms";
-    wall = getArgValue(args, "--wall-limit") ?? app.wall ?? "10s";
+    token = resolveToken(parsed, app.token);
+    domain = resolveDomain(parsed, app.domain);
+    cpu = parsed.cpuLimit ?? app.cpu ?? "50ms";
+    wall = parsed.wallLimit ?? app.wall ?? "10s";
     name = name ?? app.name;
 
-    const app_path = app.path;
-    if (!app_path) {
+    const appPath = app.path;
+    if (!appPath) {
       console.error(
-        "Error: 'path' field is required in [app] section of munk.toml",
+        `Error: 'path' field is required in [app] section of ${target}`,
       );
       Deno.exit(1);
     }
-    const scriptPath = resolve(dir_path, app_path);
+    const scriptPath = resolve(dirPath, appPath);
     code = await bundle(scriptPath);
 
-    const env_path = getArgValue(args, "--env-file") ?? app.env;
-    if (env_path) {
-      const envPath = resolve(dir_path, env_path);
-      envArr = await envs(envPath);
+    if (parsed.envFile) {
+      envArr = await loadEnvFile(parsed.envFile);
+    } else if (app.env) {
+      const envPath = resolve(dirPath, app.env);
+      envArr = await loadEnvFile(envPath);
     }
   } else {
-    token = resolveToken(args);
-    domain = resolveDomain(args);
-    cpu = getArgValue(args, "--cpu-limit") ?? "50ms";
-    wall = getArgValue(args, "--wall-limit") ?? "10s";
+    token = resolveToken(parsed);
+    domain = resolveDomain(parsed);
+    cpu = parsed.cpuLimit ?? "50ms";
+    wall = parsed.wallLimit ?? "10s";
 
     code = await bundle(target);
 
-    const envPath = getArgValue(args, "--env-file");
-    if (envPath) {
-      envArr = await envs(envPath);
+    if (parsed.envFile) {
+      envArr = await loadEnvFile(parsed.envFile);
     }
   }
 
   await upload(code, domain, token, envArr, cpu, wall, name);
 }
 
-async function handleBundle(args: string[]) {
-  if (args.length === 0) {
-    console.error("Usage: munk bundle <entry-point-file|munk.toml>");
+async function handleBundle(parsed: ParsedArgs) {
+  const target = parsed.positionals[0];
+  if (!target) {
+    console.error("Usage: munk bundle <entry-point-file|config.toml>");
     Deno.exit(1);
   }
 
-  const target = args[0];
   let scriptPath = target;
 
-  if (target.endsWith("munk.toml")) {
+  if (target.endsWith(".toml")) {
     const text = await Deno.readTextFile(target);
     const obj = parse(text) as TomlConfig;
-    const dir_path = dirname(target);
-    const app_path = obj.app?.path;
-    if (!app_path) {
+    const dirPath = dirname(target);
+    const appPath = obj.app?.path;
+    if (!appPath) {
       console.error(
-        "Error: 'path' field is required in [app] section of munk.toml",
+        `Error: 'path' field is required in [app] section of ${target}`,
       );
       Deno.exit(1);
     }
-    scriptPath = resolve(dir_path, app_path);
+    scriptPath = resolve(dirPath, appPath);
   }
 
   const code = await bundle(scriptPath);
@@ -219,9 +302,10 @@ async function handleBundle(args: string[]) {
   console.log("✅ Successfully bundled output to 'munk.js'");
 }
 
-async function handleList(args: string[]) {
-  const token = resolveToken(args);
-  const domain = resolveDomain(args);
+async function handleList(parsed: ParsedArgs) {
+  const app = await loadDefaultTomlApp();
+  const token = resolveToken(parsed, app.token);
+  const domain = resolveDomain(parsed, app.domain);
 
   const link = `${domain}/api/functions`;
   const response = await fetch(link, {
@@ -260,17 +344,18 @@ async function handleList(args: string[]) {
   }
 }
 
-async function handleDelete(args: string[]) {
-  if (args.length === 0 || args[0].startsWith("-")) {
+async function handleDelete(parsed: ParsedArgs) {
+  const functionId = parsed.positionals[0];
+  if (!functionId) {
     console.error("Usage: munk delete <function-id> [options]");
     Deno.exit(1);
   }
 
-  const functionId = args[0];
-  const token = resolveToken(args);
-  const domain = resolveDomain(args);
+  const app = await loadDefaultTomlApp();
+  const token = resolveToken(parsed, app.token);
+  const domain = resolveDomain(parsed, app.domain);
 
-  const link = `${domain}/api/functions/${functionId}`;
+  const link = `${domain}/api/functions/${encodeURIComponent(functionId)}`;
   const response = await fetch(link, {
     method: "DELETE",
     headers: {
@@ -289,13 +374,13 @@ async function handleDelete(args: string[]) {
   console.log(`🗑️ Successfully deleted function '${functionId}'`);
 }
 
-async function handleLogs(args: string[]) {
-  const follow = hasFlag(args, "-f", "--follow");
-  const token = resolveToken(args);
-  const domain = resolveDomain(args);
-  const functionId = args.find((arg) => !arg.startsWith("-"));
+async function handleLogs(parsed: ParsedArgs) {
+  const app = await loadDefaultTomlApp();
+  const token = resolveToken(parsed, app.token);
+  const domain = resolveDomain(parsed, app.domain);
+  const functionId = parsed.positionals[0];
 
-  if (follow) {
+  if (parsed.follow) {
     await streamLogs(domain, token, functionId);
   } else {
     if (!functionId) {
@@ -304,7 +389,13 @@ async function handleLogs(args: string[]) {
       );
       Deno.exit(1);
     }
-    const limit = getArgValue(args, "-l", "--limit") ?? "100";
+    const limit = parsed.limit ?? "100";
+    if (!/^\d+$/.test(limit) || Number(limit) <= 0) {
+      console.error(
+        `Error: Invalid --limit value '${limit}'. Expected a positive integer.`,
+      );
+      Deno.exit(1);
+    }
     await getLogs(domain, token, functionId, limit);
   }
 }
@@ -315,8 +406,9 @@ async function getLogs(
   functionId: string,
   limit: string,
 ) {
-  const link = `${domain}/api/logs?id=${encodeURIComponent(functionId)}&limit=${encodeURIComponent(limit)
-    }`;
+  const link = `${domain}/api/logs?id=${encodeURIComponent(functionId)}&limit=${
+    encodeURIComponent(limit)
+  }`;
   const response = await fetch(link, {
     method: "GET",
     headers: {
@@ -391,12 +483,12 @@ async function streamLogs(domain: string, token: string, functionId?: string) {
     if (done) break;
 
     buffer += value;
-    const lines = buffer.split("\n");
+    const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
 
     for (const line of lines) {
-      if (line.startsWith("data: ")) {
-        const dataStr = line.slice(6).trim();
+      if (line.startsWith("data:")) {
+        const dataStr = line.slice(5).trim();
         if (!dataStr) continue;
 
         try {
@@ -418,8 +510,9 @@ async function streamLogs(domain: string, token: string, functionId?: string) {
   }
 }
 
-async function handleHealth(args: string[]) {
-  const domain = resolveDomain(args);
+async function handleHealth(parsed: ParsedArgs) {
+  const app = await loadDefaultTomlApp();
+  const domain = resolveDomain(parsed, app.domain);
   const link = `${domain}/health`;
 
   const response = await fetch(link, {
@@ -446,7 +539,7 @@ async function handleHealth(args: string[]) {
   }
 }
 
-function formatUptime(seconds: number): string {
+export function formatUptime(seconds: number): string {
   if (seconds < 60) {
     return `${seconds}s`;
   }
@@ -467,20 +560,22 @@ function formatUptime(seconds: number): string {
 }
 
 async function bundle(file: string): Promise<string> {
-  const result = await esbuild.build({
-    entryPoints: [file],
-    bundle: true,
-    minify: true,
-    write: false,
-    format: "esm",
-    plugins: [denoPlugin()],
-  });
+  try {
+    const result = await esbuild.build({
+      entryPoints: [file],
+      bundle: true,
+      minify: true,
+      write: false,
+      format: "esm",
+      plugins: [denoPlugin()],
+    });
 
-  if (result.errors.length > 0) {
-    console.error("Errors from bundle:");
-    result.errors.forEach((error) => console.error(error));
-    Deno.exit(1);
-  } else {
+    if (result.errors.length > 0) {
+      console.error("Errors from bundle:");
+      result.errors.forEach((error) => console.error(error));
+      throw new Error("Bundling failed.");
+    }
+
     if (result.warnings.length > 0) {
       console.warn("Warnings from bundle:");
       result.warnings.forEach((warning) => console.warn(warning));
@@ -488,10 +583,11 @@ async function bundle(file: string): Promise<string> {
 
     if (result.outputFiles[0]) {
       return result.outputFiles[0].text;
-    } else {
-      console.error("No output file generated by esbuild");
-      Deno.exit(1);
     }
+
+    throw new Error("No output file generated by esbuild");
+  } finally {
+    await esbuild.stop();
   }
 }
 
@@ -538,7 +634,8 @@ async function upload(
   const functionId = response.headers.get("munk-function-id");
 
   console.log(
-    `👋 New function created with id: ${functionId}${name ? ` (name: ${name})` : ""
+    `👋 New function created with id: ${functionId}${
+      name ? ` (name: ${name})` : ""
     }`,
   );
   console.log(
@@ -546,36 +643,124 @@ async function upload(
   );
 }
 
-function domainCheck(domain: string): string {
+export function domainCheck(domain: string): string {
   if (!domain.startsWith("http://") && !domain.startsWith("https://")) {
     domain = `https://${domain}`;
   }
 
-  if (domain.endsWith("/")) {
-    domain = domain.slice(0, -1);
-  }
-
-  return domain;
+  return domain.replace(/\/+$/, "");
 }
 
-async function envs(path: string): Promise<Array<Record<string, string>>> {
-  try {
-    const data = await Deno.readTextFile(path);
-    const lines = data.split("\n");
-    const envs: Array<Record<string, string>> = [];
+export function parseEnvContent(data: string): Array<Record<string, string>> {
+  const lines = data.split(/\r?\n/);
+  const result: Array<Record<string, string>> = [];
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      const [key, ...rest] = trimmed.split("=");
-      if (key) {
-        envs.push({ [key.trim()]: rest.join("=").trim() });
-      }
+  for (const line of lines) {
+    let trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("export ")) {
+      trimmed = trimmed.slice(7).trim();
     }
 
-    return envs;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+
+    const key = trimmed.slice(0, eqIdx).trim();
+    if (!key) continue;
+
+    let value = trimmed.slice(eqIdx + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+      const escapes: Record<string, string> = {
+        n: "\n",
+        r: "\r",
+        t: "\t",
+        '"': '"',
+        "\\": "\\",
+      };
+      value = value
+        .slice(1, -1)
+        .replace(/\\([nrt"\\])/g, (_, ch: string) => escapes[ch]);
+    } else if (
+      value.length >= 2 &&
+      value.startsWith("'") &&
+      value.endsWith("'")
+    ) {
+      value = value.slice(1, -1);
+    }
+
+    result.push({ [key]: value });
+  }
+
+  return result;
+}
+
+async function loadEnvFile(
+  path: string,
+): Promise<Array<Record<string, string>>> {
+  try {
+    const data = await Deno.readTextFile(path);
+    return parseEnvContent(data);
   } catch (error) {
-    console.error(`Error reading env file '${path}':`, error);
-    return [];
+    throw new Error(
+      `Failed to read env file '${path}': ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const parsed = parseCliArgs(Deno.args);
+
+    if (parsed.help || (parsed.positionals.length === 0 && !parsed.version)) {
+      printHelp();
+      Deno.exit(0);
+    }
+
+    if (parsed.version) {
+      console.log(`munk version: ${VERSION}`);
+      Deno.exit(0);
+    }
+
+    const [command, ...restPositionals] = parsed.positionals;
+    const cmdArgs: ParsedArgs = {
+      ...parsed,
+      positionals: restPositionals,
+    };
+
+    switch (command) {
+      case "help":
+        printHelp();
+        break;
+      case "version":
+        console.log(`munk version: ${VERSION}`);
+        break;
+      case "deploy":
+        await handleDeploy(cmdArgs);
+        break;
+      case "bundle":
+        await handleBundle(cmdArgs);
+        break;
+      case "list":
+        await handleList(cmdArgs);
+        break;
+      case "delete":
+        await handleDelete(cmdArgs);
+        break;
+      case "logs":
+        await handleLogs(cmdArgs);
+        break;
+      case "health":
+        await handleHealth(cmdArgs);
+        break;
+      default:
+        console.error(`Unknown command: '${command}'`);
+        printHelp();
+        Deno.exit(1);
+    }
+  } catch (ex) {
+    console.error(ex instanceof Error ? ex.message : ex);
+    Deno.exit(1);
   }
 }
