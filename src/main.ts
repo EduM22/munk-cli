@@ -1,9 +1,9 @@
 import * as esbuild from "esbuild";
 import { denoPlugin } from "@deno/esbuild-plugin";
 import { parse } from "@std/toml";
-import { dirname, resolve } from "@std/path";
+import { dirname, extname, join, relative, resolve } from "@std/path";
 
-const VERSION = "v0.9.0";
+const VERSION = "v0.10.0";
 
 function printHelp() {
   console.log(
@@ -25,6 +25,7 @@ Options:
   --h, --host <domain>      Munk server host URL (default: https://admin.ecma.run or MUNK_HOST env)
   -n, --name <name>         Function name (deploy only)
   --env-file <file>         Path to .env file for function environment variables (deploy only)
+  --static <dir>            Directory of static files to bundle as 'munk:static' (deploy, bundle)
   --cpu-limit <limit>       CPU limit for execution (deploy only, default: 50ms)
   --wall-limit <limit>      Wall time limit for execution (deploy only, default: 10s)
   -f, --follow              Stream real-time logs via SSE (logs only)
@@ -45,6 +46,7 @@ export interface ParsedArgs {
   host?: string;
   name?: string;
   envFile?: string;
+  staticDir?: string;
   cpuLimit?: string;
   wallLimit?: string;
   limit?: string;
@@ -58,6 +60,7 @@ type ValueOptionKey =
   | "host"
   | "name"
   | "envFile"
+  | "staticDir"
   | "cpuLimit"
   | "wallLimit"
   | "limit";
@@ -73,6 +76,7 @@ const VALUE_FLAGS: Record<string, ValueOptionKey> = {
   "-n": "name",
   "--name": "name",
   "--env-file": "envFile",
+  "--static": "staticDir",
   "--cpu-limit": "cpuLimit",
   "--wall-limit": "wallLimit",
   "-l": "limit",
@@ -188,6 +192,7 @@ interface TomlAppConfig {
   token?: string;
   name?: string;
   env?: string;
+  static?: string;
   cpu?: string;
   wall?: string;
 }
@@ -250,7 +255,12 @@ async function handleDeploy(parsed: ParsedArgs) {
       Deno.exit(1);
     }
     const scriptPath = resolve(dirPath, appPath);
-    code = await bundle(scriptPath);
+    const staticDir = parsed.staticDir
+      ? resolve(parsed.staticDir)
+      : app.static
+      ? resolve(dirPath, app.static)
+      : undefined;
+    code = await bundle(scriptPath, { staticDir });
 
     if (parsed.envFile) {
       envArr = await loadEnvFile(parsed.envFile);
@@ -264,7 +274,8 @@ async function handleDeploy(parsed: ParsedArgs) {
     cpu = parsed.cpuLimit ?? "50ms";
     wall = parsed.wallLimit ?? "10s";
 
-    code = await bundle(target);
+    const staticDir = parsed.staticDir ? resolve(parsed.staticDir) : undefined;
+    code = await bundle(target, { staticDir });
 
     if (parsed.envFile) {
       envArr = await loadEnvFile(parsed.envFile);
@@ -277,11 +288,14 @@ async function handleDeploy(parsed: ParsedArgs) {
 async function handleBundle(parsed: ParsedArgs) {
   const target = parsed.positionals[0];
   if (!target) {
-    console.error("Usage: munk bundle <entry-point-file|config.toml>");
+    console.error(
+      "Usage: munk bundle <entry-point-file|config.toml> [--static <dir>]",
+    );
     Deno.exit(1);
   }
 
   let scriptPath = target;
+  let staticDir = parsed.staticDir ? resolve(parsed.staticDir) : undefined;
 
   if (target.endsWith(".toml")) {
     const text = await Deno.readTextFile(target);
@@ -295,9 +309,12 @@ async function handleBundle(parsed: ParsedArgs) {
       Deno.exit(1);
     }
     scriptPath = resolve(dirPath, appPath);
+    if (!staticDir && obj.app?.static) {
+      staticDir = resolve(dirPath, obj.app.static);
+    }
   }
 
-  const code = await bundle(scriptPath);
+  const code = await bundle(scriptPath, { staticDir });
   await Deno.writeFile("munk.js", new TextEncoder().encode(code));
   console.log("✅ Successfully bundled output to 'munk.js'");
 }
@@ -559,7 +576,267 @@ export function formatUptime(seconds: number): string {
   return parts.join(" ");
 }
 
-async function bundle(file: string): Promise<string> {
+export interface BundleOptions {
+  staticDir?: string;
+}
+
+export interface StaticMimeInfo {
+  contentType: string;
+  isText: boolean;
+}
+
+const MIME_TYPES: Record<string, StaticMimeInfo> = {
+  ".html": { contentType: "text/html; charset=utf-8", isText: true },
+  ".htm": { contentType: "text/html; charset=utf-8", isText: true },
+  ".css": { contentType: "text/css; charset=utf-8", isText: true },
+  ".js": { contentType: "application/javascript; charset=utf-8", isText: true },
+  ".mjs": {
+    contentType: "application/javascript; charset=utf-8",
+    isText: true,
+  },
+  ".json": { contentType: "application/json; charset=utf-8", isText: true },
+  ".map": { contentType: "application/json; charset=utf-8", isText: true },
+  ".svg": { contentType: "image/svg+xml; charset=utf-8", isText: true },
+  ".txt": { contentType: "text/plain; charset=utf-8", isText: true },
+  ".xml": { contentType: "application/xml; charset=utf-8", isText: true },
+  ".md": { contentType: "text/markdown; charset=utf-8", isText: true },
+  ".csv": { contentType: "text/csv; charset=utf-8", isText: true },
+  ".toml": { contentType: "application/toml; charset=utf-8", isText: true },
+  ".yaml": { contentType: "application/yaml; charset=utf-8", isText: true },
+  ".yml": { contentType: "application/yaml; charset=utf-8", isText: true },
+  ".png": { contentType: "image/png", isText: false },
+  ".jpg": { contentType: "image/jpeg", isText: false },
+  ".jpeg": { contentType: "image/jpeg", isText: false },
+  ".gif": { contentType: "image/gif", isText: false },
+  ".webp": { contentType: "image/webp", isText: false },
+  ".avif": { contentType: "image/avif", isText: false },
+  ".ico": { contentType: "image/x-icon", isText: false },
+  ".woff": { contentType: "font/woff", isText: false },
+  ".woff2": { contentType: "font/woff2", isText: false },
+  ".ttf": { contentType: "font/ttf", isText: false },
+  ".otf": { contentType: "font/otf", isText: false },
+  ".pdf": { contentType: "application/pdf", isText: false },
+  ".wasm": { contentType: "application/wasm", isText: false },
+  ".mp3": { contentType: "audio/mpeg", isText: false },
+  ".mp4": { contentType: "video/mp4", isText: false },
+  ".webm": { contentType: "video/webm", isText: false },
+  ".zip": { contentType: "application/zip", isText: false },
+};
+
+export function getStaticMimeInfo(filePath: string): StaticMimeInfo {
+  const ext = extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] ?? {
+    contentType: "application/octet-stream",
+    isText: false,
+  };
+}
+
+function encodeBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function assertValidStaticDir(dir: string): Promise<void> {
+  let stat: Deno.FileInfo;
+  try {
+    stat = await Deno.stat(dir);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      throw new Error(`Static directory not found: '${dir}'`);
+    }
+    throw new Error(
+      `Failed to access static directory '${dir}': ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  if (!stat.isDirectory) {
+    throw new Error(`Static path is not a directory: '${dir}'`);
+  }
+}
+
+async function collectStaticFiles(rootDir: string): Promise<string[]> {
+  const files: string[] = [];
+
+  async function walk(currentDir: string): Promise<void> {
+    for await (const entry of Deno.readDir(currentDir)) {
+      if (entry.name === ".DS_Store") continue;
+      const fullPath = join(currentDir, entry.name);
+      if (entry.isDirectory) {
+        await walk(fullPath);
+      } else if (entry.isFile) {
+        files.push(fullPath);
+      }
+    }
+  }
+
+  await walk(rootDir);
+  files.sort();
+  return files;
+}
+
+function createRawAssetsPlugin(): esbuild.Plugin {
+  return {
+    name: "munk-raw-assets",
+    setup(build) {
+      build.onLoad({ filter: /.*/, namespace: "file" }, async (args) => {
+        if (args.with.type === "text") {
+          return {
+            contents: await Deno.readTextFile(args.path),
+            loader: "text",
+          };
+        }
+        if (args.with.type === "bytes") {
+          return {
+            contents: await Deno.readFile(args.path),
+            loader: "binary",
+          };
+        }
+        return null;
+      });
+    },
+  };
+}
+
+function createStaticDirPlugin(staticDir?: string): esbuild.Plugin {
+  return {
+    name: "munk-static-dir",
+    setup(build) {
+      build.onResolve({ filter: /^munk:static$/ }, () => ({
+        path: "munk:static",
+        namespace: "munk-static",
+      }));
+
+      build.onLoad({ filter: /.*/, namespace: "munk-static" }, async () => {
+        if (!staticDir) {
+          return {
+            errors: [{
+              text:
+                "Cannot import 'munk:static': no static directory configured. Pass '--static <dir>' or set 'static' in [app] of munk.toml.",
+            }],
+          };
+        }
+
+        const files = await collectStaticFiles(staticDir);
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        const entries: string[] = [];
+        let hasBinary = false;
+
+        for (const fullPath of files) {
+          const urlPath = "/" +
+            relative(staticDir, fullPath).replaceAll("\\", "/");
+          const mime = getStaticMimeInfo(fullPath);
+          const raw = await Deno.readFile(fullPath);
+
+          let contentExpr: string;
+          if (mime.isText) {
+            try {
+              const text = decoder.decode(raw);
+              contentExpr = JSON.stringify(text);
+            } catch {
+              hasBinary = true;
+              contentExpr = `__b64(${JSON.stringify(encodeBase64(raw))})`;
+            }
+          } else {
+            hasBinary = true;
+            contentExpr = `__b64(${JSON.stringify(encodeBase64(raw))})`;
+          }
+
+          entries.push(
+            `  ${
+              JSON.stringify(urlPath)
+            }: { content: ${contentExpr}, contentType: ${
+              JSON.stringify(mime.contentType)
+            }, size: ${raw.byteLength} },`,
+          );
+        }
+
+        const b64Helper = hasBinary
+          ? `const __b64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const __b64Lookup = new Uint8Array(128);
+for (let i = 0; i < __b64Chars.length; i++) __b64Lookup[__b64Chars.charCodeAt(i)] = i;
+function __b64(s) {
+  const len = s.length;
+  let pad = 0;
+  if (len >= 2 && s[len - 2] === "=") pad = 2;
+  else if (len >= 1 && s[len - 1] === "=") pad = 1;
+  const out = new Uint8Array(((len * 3) >> 2) - pad);
+  let p = 0;
+  for (let i = 0; i < len; i += 4) {
+    const a = __b64Lookup[s.charCodeAt(i)];
+    const b = __b64Lookup[s.charCodeAt(i + 1)];
+    const c = __b64Lookup[s.charCodeAt(i + 2)];
+    const d = __b64Lookup[s.charCodeAt(i + 3)];
+    out[p++] = (a << 2) | (b >> 4);
+    if (p < out.length) out[p++] = ((b & 15) << 4) | (c >> 2);
+    if (p < out.length) out[p++] = ((c & 3) << 6) | d;
+  }
+  return out;
+}
+`
+          : "";
+
+        const contents = `${b64Helper}export const assets = {
+${entries.join("\n")}
+};
+
+export function serveStatic(req) {
+  let method = "GET";
+  let rawPath;
+  if (typeof req === "string") {
+    rawPath = req.startsWith("http://") || req.startsWith("https://")
+      ? new URL(req).pathname
+      : req.split("?")[0];
+  } else {
+    method = req.method.toUpperCase();
+    if (method !== "GET" && method !== "HEAD") return null;
+    rawPath = new URL(req.url).pathname;
+  }
+  let pathname;
+  try {
+    pathname = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (!pathname.startsWith("/")) pathname = "/" + pathname;
+  const has = Object.prototype.hasOwnProperty;
+  let asset = has.call(assets, pathname) ? assets[pathname] : undefined;
+  if (!asset) {
+    const indexPath = pathname.endsWith("/")
+      ? pathname + "index.html"
+      : pathname + "/index.html";
+    if (has.call(assets, indexPath)) {
+      asset = assets[indexPath];
+    }
+  }
+  if (!asset) return null;
+  return new Response(method === "HEAD" ? null : asset.content, {
+    status: 200,
+    headers: { "content-type": asset.contentType },
+  });
+}
+
+export default assets;
+`;
+
+        return { contents, loader: "js" };
+      });
+    },
+  };
+}
+
+export async function bundle(
+  file: string,
+  options: BundleOptions = {},
+): Promise<string> {
+  if (options.staticDir) {
+    await assertValidStaticDir(options.staticDir);
+  }
+
   try {
     const result = await esbuild.build({
       entryPoints: [file],
@@ -567,7 +844,12 @@ async function bundle(file: string): Promise<string> {
       minify: true,
       write: false,
       format: "esm",
-      plugins: [denoPlugin()],
+      target: "es2022",
+      plugins: [
+        createStaticDirPlugin(options.staticDir),
+        createRawAssetsPlugin(),
+        denoPlugin(),
+      ],
     });
 
     if (result.errors.length > 0) {
