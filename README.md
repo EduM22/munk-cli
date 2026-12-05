@@ -121,6 +121,7 @@ munk health --host http://localhost:3000
 | `--host <url>` | `--h`, `--domain` | `https://admin.ecma.run` | All except `bundle` | Munk server host URL |
 | `--name <name>` | `-n` | — | `deploy` | Optional function name |
 | `--env-file <file>` | — | — | `deploy` | Path to a `.env` file for function environment variables |
+| `--static <dir>` | — | — | `deploy`, `bundle` | Directory of static files to bundle as `munk:static` |
 | `--cpu-limit <limit>` | — | `50ms` | `deploy` | CPU execution time limit |
 | `--wall-limit <limit>` | — | `10s` | `deploy` | Wall-clock execution time limit |
 | `--follow` | `-f` | `false` | `logs` | Stream real-time logs via SSE |
@@ -152,8 +153,62 @@ name = "my-func"                  # (optional) Function name
 domain = "http://localhost:3000"  # (optional) Server host URL (default: https://admin.ecma.run)
 # token = "your-admin-token"      # (optional) Auth token — prefer MUNK_TOKEN env var instead
 env = "./prod.env"                # (optional) Path to .env file, resolved relative to this file
+static = "./public"               # (optional) Directory of static files to bundle as "munk:static"
 cpu = "50ms"                      # (optional) CPU time limit (default: 50ms)
 wall = "10s"                      # (optional) Wall time limit (default: 10s)
 ```
 
 > **Security:** Avoid committing `token` values in `munk.toml` to version control. Use the `MUNK_TOKEN` environment variable or pass `--token` at runtime instead.
+
+---
+
+## Static Files
+
+`munk` supports embedding static files directly into the bundled JavaScript file in two ways:
+
+### 1. Direct Raw Imports
+
+Import individual text or binary files using Deno's import attributes:
+
+```ts
+import html from "./index.html" with { type: "text" };
+import css from "./style.css" with { type: "text" };
+import logo from "./logo.png" with { type: "bytes" };
+
+Munk.serve((req: Request) => {
+  const { pathname } = new URL(req.url);
+  if (pathname === "/style.css") {
+    return new Response(css, { headers: { "content-type": "text/css" } });
+  }
+  if (pathname === "/logo.png") {
+    return new Response(logo, { headers: { "content-type": "image/png" } });
+  }
+  return new Response(html, { headers: { "content-type": "text/html" } });
+});
+```
+
+### 2. Static Directory (`munk:static`)
+
+Bundle an entire directory by passing `--static <dir>` or setting `static = "./public"` under `[app]` in `munk.toml`:
+
+```bash
+munk bundle ./script.ts --static ./public
+# OR
+munk deploy ./munk.toml
+```
+
+Then import the virtual `munk:static` module in your function:
+
+```ts
+import assets, { serveStatic } from "munk:static";
+
+Munk.serve((req: Request) => {
+  const staticRes = serveStatic(req);
+  if (staticRes) return staticRes;
+
+  return Response.json({ files: Object.keys(assets) });
+});
+```
+
+- `assets` maps URL paths (e.g. `"/index.html"`, `"/images/logo.png"`) to `{ content, contentType, size }`, where `content` is a `string` for text MIME types and a `Uint8Array` for binary files.
+- `serveStatic(req)` handles `GET` and `HEAD` requests, resolves directory `index.html` files, sets `content-type`, and returns `null` when no asset matches.
